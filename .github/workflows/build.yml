@@ -1,0 +1,148 @@
+name: Build HeartSteal
+
+on:
+  push:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Minecraft ${{ matrix.minecraft }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - minecraft: "26.2"
+            loader: "0.19.3"
+            fabric_api: "0.161.0+26.2"
+            loom: "1.17-SNAPSHOT"
+            gradle: "9.5.1"
+          - minecraft: "26.3"
+            loader: "0.19.5"
+            fabric_api: "0.160.7+26.3"
+            loom: "1.17-SNAPSHOT"
+            gradle: "9.6.0"
+          - minecraft: "26.4"
+            loader: "0.20.1"
+            fabric_api: "0.169.4+26.4"
+            loom: "1.19-SNAPSHOT"
+            gradle: "9.8.0"
+    env:
+      VERSIONS: >-
+        -Pminecraft_version=${{ matrix.minecraft }}
+        -Ploader_version=${{ matrix.loader }}
+        -Pfabric_api_version=${{ matrix.fabric_api }}
+        -Ploom_version=${{ matrix.loom }}
+      JAR_NAME: HeartSteal-Lifesteal-${{ matrix.minecraft }}-Fabric.jar
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Find the ZIP, extract it and locate the project
+        run: |
+          set -euo pipefail
+          cd "$GITHUB_WORKSPACE"
+          out="$RUNNER_TEMP/unpacked"
+          rm -rf "$out"
+          mkdir -p "$out"
+
+          extract() {
+            echo "Extracting: $1"
+            n=$((${n:-0} + 1))
+            unzip -oq "$1" -d "$out/$n" || echo "::warning::unzip reported a problem with $1"
+          }
+
+          # Prints the shallowest folder that holds build.gradle and the mod source
+          find_project() {
+            while IFS=$'\t' read -r _ dir; do
+              if [ -f "$dir/src/main/java/com/heartsteal/HeartSteal.java" ]; then
+                echo "$dir"
+                return
+              fi
+            done < <(find "$1" -name build.gradle -not -path '*/__MACOSX/*' -printf '%d\t%h\n' | sort -n)
+          }
+
+          # Any ZIP in the repository, whatever its exact name or folder
+          while IFS= read -r -d '' zip; do
+            extract "$zip"
+          done < <(find . -type f -iname '*.zip' -not -path './.git/*' -print0 | sort -z)
+
+          project="$(find_project "$out")"
+
+          # A ZIP that was zipped a second time
+          if [ -z "$project" ]; then
+            while IFS= read -r -d '' zip; do
+              extract "$zip"
+            done < <(find "$out" -type f -iname '*.zip' -print0 | sort -z)
+            project="$(find_project "$out")"
+          fi
+
+          # Files that were uploaded already extracted
+          if [ -z "$project" ]; then
+            project="$(find_project "$GITHUB_WORKSPACE")"
+          fi
+
+          if [ -z "$project" ]; then
+            echo "::error::Could not find build.gradle next to src/main/java/com/heartsteal/HeartSteal.java. See the file list in this step's log."
+            echo "--- Files in the repository"
+            find . -type f -not -path './.git/*'
+            echo "--- Files extracted from ZIPs"
+            find "$out" -type f
+            exit 1
+          fi
+
+          echo "Project root: $project"
+          ls -la "$project"
+          echo "PROJECT_DIR=$project" >> "$GITHUB_ENV"
+
+      - uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: "25"
+
+      - uses: gradle/actions/setup-gradle@v6
+        with:
+          gradle-version: ${{ matrix.gradle }}
+          cache-disabled: true
+
+      - name: Build the jar against real Minecraft and Fabric
+        working-directory: ${{ env.PROJECT_DIR }}
+        run: gradle jar $VERSIONS --stacktrace
+
+      - name: Check the jar
+        working-directory: ${{ env.PROJECT_DIR }}
+        run: |
+          jar="build/libs/$JAR_NAME"
+          test -s "$jar"
+          unzip -l "$jar" | grep -q 'com/heartsteal/HeartSteal.class'
+          unzip -l "$jar" | grep -q 'com/heartsteal/HeartStealClient.class'
+          unzip -p "$jar" fabric.mod.json | grep -q '"minecraft": "~${{ matrix.minecraft }}"'
+
+      - name: Upload the jar
+        uses: actions/upload-artifact@v7
+        with:
+          path: ${{ env.PROJECT_DIR }}/build/libs/${{ env.JAR_NAME }}
+          archive: false
+          if-no-files-found: error
+
+      - name: Healing tests in a real game server
+        working-directory: ${{ env.PROJECT_DIR }}
+        run: |
+          set -o pipefail
+          gradle runGameTest -PwithTests $VERSIONS --stacktrace 2>&1 | tee gametest.log
+          passed=$(grep -c 'HEARTSTEAL TEST PASSED' gametest.log || true)
+          echo "Tests passed: $passed of 6"
+          test "$passed" -ge 6
+
+      - name: Upload the logs if something failed
+        if: failure() && env.PROJECT_DIR != ''
+        uses: actions/upload-artifact@v7
+        with:
+          name: logs-${{ matrix.minecraft }}
+          path: |
+            ${{ env.PROJECT_DIR }}/gametest.log
+            ${{ env.PROJECT_DIR }}/build/run/**/logs/
+          if-no-files-found: ignore
