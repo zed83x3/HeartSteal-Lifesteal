@@ -1,58 +1,97 @@
-plugins {
-	id 'net.fabricmc.fabric-loom' version "${loom_version}"
-}
+name: Build HeartSteal
 
-version = "${project.mod_version}+${project.minecraft_version}"
-group = 'com.heartsteal'
+on:
+  push:
+  workflow_dispatch:
 
-loom {
-	mods {
-		heartsteal {
-			sourceSet sourceSets.main
-		}
-	}
-}
+permissions:
+  contents: read
 
-// The test mod is only set up when asked for, so it can never affect the released jar
-if (project.hasProperty('withTests')) {
-	fabricApi {
-		configureTests {
-			createSourceSet = true
-			modId = 'heartsteal-test'
-			enableClientGameTests = false
-		}
-	}
-}
+jobs:
+  build:
+    name: Minecraft ${{ matrix.minecraft }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - minecraft: "26.2"
+            loader: "0.19.3"
+            fabric_api: "0.161.0+26.2"
+            loom: "1.17-SNAPSHOT"
+            gradle: "9.5.1"
+          - minecraft: "26.3"
+            loader: "0.19.5"
+            fabric_api: "0.160.7+26.3"
+            loom: "1.17-SNAPSHOT"
+            gradle: "9.6.0"
+          - minecraft: "26.4"
+            loader: "0.20.1"
+            fabric_api: "0.169.4+26.4"
+            loom: "1.19-SNAPSHOT"
+            gradle: "9.8.0"
+    env:
+      VERSIONS: >-
+        -Pminecraft_version=${{ matrix.minecraft }}
+        -Ploader_version=${{ matrix.loader }}
+        -Pfabric_api_version=${{ matrix.fabric_api }}
+        -Ploom_version=${{ matrix.loom }}
+      JAR: build/libs/HeartSteal-Lifesteal-${{ matrix.minecraft }}-Fabric.jar
+    steps:
+      - uses: actions/checkout@v7
 
-dependencies {
-	minecraft "com.mojang:minecraft:${project.minecraft_version}"
-	implementation "net.fabricmc:fabric-loader:${project.loader_version}"
-	implementation "net.fabricmc.fabric-api:fabric-api:${project.fabric_api_version}"
-}
+      - name: Unpack the source zip, if that is what was uploaded
+        run: |
+          if [ ! -f build.gradle ] && [ -f HeartSteal-source.zip ]; then
+            unzip -oq HeartSteal-source.zip
+          fi
+          if [ ! -f build.gradle ]; then
+            echo "::error::No build.gradle or HeartSteal-source.zip in the repository root"
+            exit 1
+          fi
 
-processResources {
-	def props = [
-			version  : project.version,
-			minecraft: project.minecraft_version,
-			loader   : project.loader_version
-	]
-	inputs.properties(props)
+      - uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: "25"
 
-	filesMatching('fabric.mod.json') {
-		expand props
-	}
-}
+      - uses: gradle/actions/setup-gradle@v6
+        with:
+          gradle-version: ${{ matrix.gradle }}
+          cache-provider: basic
 
-tasks.withType(JavaCompile).configureEach {
-	options.release = 25
-	options.encoding = 'UTF-8'
-}
+      - name: Build the jar against real Minecraft and Fabric
+        run: gradle jar $VERSIONS --stacktrace
 
-java {
-	sourceCompatibility = JavaVersion.VERSION_25
-	targetCompatibility = JavaVersion.VERSION_25
-}
+      - name: Check the jar
+        run: |
+          test -s "$JAR"
+          unzip -l "$JAR" | grep -q 'com/heartsteal/HeartSteal.class'
+          unzip -l "$JAR" | grep -q 'com/heartsteal/HeartStealClient.class'
+          unzip -p "$JAR" fabric.mod.json | grep -q '"minecraft": "~${{ matrix.minecraft }}"'
 
-tasks.named('jar') {
-	archiveFileName = "HeartSteal-Lifesteal-${project.minecraft_version}-Fabric.jar"
-}
+      - name: Upload the jar
+        uses: actions/upload-artifact@v7
+        with:
+          path: ${{ env.JAR }}
+          archive: false
+          if-no-files-found: error
+
+      - name: Healing tests in a real game server
+        run: |
+          set -o pipefail
+          gradle runGameTest -PwithTests $VERSIONS --stacktrace 2>&1 | tee gametest.log
+          passed=$(grep -c 'HEARTSTEAL TEST PASSED' gametest.log || true)
+          echo "Tests passed: $passed of 6"
+          test "$passed" -ge 6
+
+      - name: Upload the logs if something failed
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: logs-${{ matrix.minecraft }}
+          path: |
+            gametest.log
+            build/run/**/logs/
+          if-no-files-found: ignore
